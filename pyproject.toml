@@ -1,7 +1,7 @@
 [project]
 name = "comfyui-wemm-video"
 description = "WeMM-Video-9B 多模态理解模型的 ComfyUI 自定义节点（文本、图像、视频及内嵌音轨、独立音频的统一理解与文本生成）"
-version = "1.0.0"
+version = "1.0.1"
 requires-python = ">=3.9"
 dependencies = [
     # 仅使用 ComfyUI 自带依赖（torch、tokenizers 等），无额外依赖
