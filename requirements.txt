@@ -1,0 +1,1 @@
+# 本插件仅使用 ComfyUI 自带依赖（torch、tokenizers 等），无需额外安装。

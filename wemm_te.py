@@ -1,0 +1,88 @@
+from types import SimpleNamespace
+
+import torch
+
+import comfy.sd
+import comfy.sd1_clip
+import comfy.text_encoders.qwen35
+import comfy.text_encoders.qwen_vl
+import comfy.utils
+
+from .wemm_audio import WemmAudioTower
+from .wemm_tokenizer import WemmTokenizer
+
+PREFIXES = {
+    "model.language_model.": "model.",
+    "model.visual.": "visual.",
+    "model.audio.": "audio.",
+    "lm_head.": "model.lm_head.",
+}
+STOP_TOKENS = [248044, 248046]
+
+
+class WemmQwen35(comfy.text_encoders.qwen35.Qwen35):
+    model_type = "qwen35_9b"
+
+    def __init__(self, config_dict, dtype, device, operations):
+        super().__init__(config_dict, dtype, device, operations)
+        self.audio = WemmAudioTower(dtype=dtype, device=device, operations=operations)
+
+    def preprocess_embed(self, embed, device):
+        if embed["type"] == "audio":
+            clip = embed["data"]
+            tokens = self.audio.encode(clip, device=device, dtype=self.dtype)
+            group = embed["group"]
+            start = sum(clip.groups[:group])
+            group_tokens = tokens[start:start + clip.groups[group]]
+            return group_tokens.view(1, -1, group_tokens.shape[-1]), None
+        return super().preprocess_embed(embed, device)
+
+
+class WemmClipModel(comfy.sd1_clip.SDClipModel):
+    def __init__(self, device="cpu", layer="hidden", layer_idx=-2, dtype=None, attention_mask=True, model_options={}):
+        super().__init__(device=device, layer=layer, layer_idx=layer_idx, textmodel_json_config={}, dtype=dtype,
+                         special_tokens={}, layer_norm_hidden_state=False, model_class=WemmQwen35,
+                         enable_attention_masks=attention_mask, return_attention_masks=attention_mask,
+                         model_options=model_options)
+        self.special_tokens = {"pad": self.transformer.model.config.stop_tokens[0]}
+
+    def generate(self, tokens, do_sample, max_length, temperature, top_k, top_p, min_p, repetition_penalty,
+                 seed, presence_penalty=0.0, mtp=True):
+        if isinstance(tokens, dict):
+            tokens = next(iter(tokens.values()))
+        tokens_only = [[t[0] for t in batch] for batch in tokens]
+        embeds, _, _, embeds_info = self.process_tokens(tokens_only, self.execution_device)
+        position_ids = comfy.text_encoders.qwen_vl.qwen2vl_mrope_position_ids(embeds_info, embeds.shape[1], embeds.device)
+        return self.transformer.generate(embeds, do_sample, max_length, temperature, top_k, top_p, min_p,
+                                         repetition_penalty, seed, presence_penalty=presence_penalty,
+                                         position_ids=position_ids, mtp=False)
+
+
+class WemmTEModel(comfy.sd1_clip.SD1ClipModel):
+    def __init__(self, device="cpu", dtype=None, model_options={}):
+        super().__init__(device=device, dtype=dtype, name="wemm", clip_model=WemmClipModel, model_options=model_options)
+
+
+def load_wemm_clip(path):
+    sd = comfy.utils.load_torch_file(path, safe_load=True)
+    if "model.audio.q_tokens" not in sd or "model.language_model.embed_tokens.weight" not in sd:
+        raise ValueError("{} is not a WeMM-Video checkpoint".format(path))
+    sd = comfy.utils.state_dict_prefix_replace(sd, PREFIXES)
+
+    model_options = {"dtype": torch.bfloat16}
+    quant = comfy.utils.detect_layer_quantization(sd, "")
+    if quant is not None:
+        model_options["quantization_metadata"] = quant
+    model_options["wemm_model_config"] = {
+        "vocab_size": sd["model.embed_tokens.weight"].shape[0],
+        "stop_tokens": STOP_TOKENS,
+    }
+
+    target = SimpleNamespace(params={}, clip=WemmTEModel, tokenizer=WemmTokenizer)
+    parameters = sum(tensor.numel() for tensor in sd.values() if tensor.dim() > 0)
+    clip = comfy.sd.CLIP(target, state_dict=[sd], model_options=model_options, parameters=parameters)
+
+    audio_tokens = clip.cond_stage_model.wemm.transformer.audio.q_tokens.detach().to("cpu")
+    if not torch.equal(audio_tokens, sd["audio.q_tokens"]):
+        raise RuntimeError("WeMM audio tower weights did not load from {}".format(path))
+    return clip
