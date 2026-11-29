@@ -8,7 +8,7 @@ import comfy.text_encoders.qwen35
 import comfy.text_encoders.qwen_vl
 import comfy.utils
 
-from .wemm_audio import WemmAudioTower
+from .wemm_audio import QFORMER_OUT, WemmAudioTower
 from .wemm_tokenizer import WemmTokenizer
 
 PREFIXES = {
@@ -24,8 +24,16 @@ class WemmQwen35(comfy.text_encoders.qwen35.Qwen35):
     model_type = "qwen35_9b"
 
     def __init__(self, config_dict, dtype, device, operations):
-        super().__init__(config_dict, dtype, device, operations)
-        self.audio = WemmAudioTower(dtype=dtype, device=device, operations=operations)
+        self.model_type = config_dict.get("model_type", self.model_type)
+        audio_output_size = config_dict.get("audio_output_size", QFORMER_OUT)
+        qwen_config = {key: value for key, value in config_dict.items() if key not in ("model_type", "audio_output_size")}
+        super().__init__(qwen_config, dtype, device, operations)
+        self.audio = WemmAudioTower(
+            dtype=dtype,
+            device=device,
+            operations=operations,
+            output_dim=audio_output_size,
+        )
 
     def preprocess_embed(self, embed, device):
         if embed["type"] == "audio":
@@ -73,10 +81,24 @@ def load_wemm_clip(path):
     quant = comfy.utils.detect_layer_quantization(sd, "")
     if quant is not None:
         model_options["quantization_metadata"] = quant
-    model_options["wemm_model_config"] = {
+    hidden_size = sd["model.embed_tokens.weight"].shape[1]
+    if hidden_size not in (2560, 4096):
+        raise ValueError("Unsupported WeMM-Video hidden size {}".format(hidden_size))
+    wemm_model_config = {
         "vocab_size": sd["model.embed_tokens.weight"].shape[0],
         "stop_tokens": STOP_TOKENS,
     }
+    if hidden_size == 2560:
+        audio_output_size = sd["audio.audio_proj.weight"].shape[0]
+        if audio_output_size != hidden_size:
+            raise ValueError("WeMM-Video-4B audio projection has output size {}, expected {}".format(
+                audio_output_size, hidden_size
+            ))
+        wemm_model_config.update({
+            "model_type": "qwen35_4b",
+            "audio_output_size": audio_output_size,
+        })
+    model_options["wemm_model_config"] = wemm_model_config
 
     target = SimpleNamespace(params={}, clip=WemmTEModel, tokenizer=WemmTokenizer)
     parameters = sum(tensor.numel() for tensor in sd.values() if tensor.dim() > 0)

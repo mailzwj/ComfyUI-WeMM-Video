@@ -178,8 +178,9 @@ class WemmAudioClip:
 
 
 class WemmAudioTower(torch.nn.Module):
-    def __init__(self, dtype, device, operations):
+    def __init__(self, dtype, device, operations, output_dim=QFORMER_OUT):
         super().__init__()
+        self.output_dim = output_dim
         self.conv1 = operations.Conv1d(128, AUDIO_DIM, 3, padding=1, dtype=dtype, device=device)
         self.conv2 = operations.Conv1d(AUDIO_DIM, AUDIO_DIM, 3, stride=2, padding=1, dtype=dtype, device=device)
         self.embed_positions = operations.Embedding(AUDIO_POSITIONS, AUDIO_DIM, dtype=dtype, device=device)
@@ -189,7 +190,7 @@ class WemmAudioTower(torch.nn.Module):
         self.layer_norm = operations.LayerNorm(AUDIO_DIM, dtype=dtype, device=device)
         self.qformer = WemmQFormer(dtype, device, operations)
         self.q_tokens = torch.nn.Parameter(torch.empty(1, 1, QFORMER_DIM, device=device, dtype=dtype))
-        self.audio_proj = operations.Linear(QFORMER_DIM, QFORMER_OUT, dtype=dtype, device=device)
+        self.audio_proj = operations.Linear(QFORMER_DIM, output_dim, dtype=dtype, device=device)
 
     def forward(self, mel):
         x = F.gelu(self.conv1(mel))
@@ -206,11 +207,11 @@ class WemmAudioTower(torch.nn.Module):
         windows = windows.view(b, AUDIO_DIM, kernel, -1).permute(0, 3, 2, 1).reshape(-1, kernel, AUDIO_DIM)
         query = self.q_tokens.expand(windows.shape[0], -1, -1)
         out = self.audio_proj(self.qformer(query, windows))
-        return out.reshape(b, -1, QFORMER_OUT)
+        return out.reshape(b, -1, self.output_dim)
 
     def encode(self, clip, device, dtype):
         if clip.tokens is None:
             mel = clip.mel.to(device=device, dtype=dtype)
             chunks = [self(mel[start:start + MEL_CHUNK_BATCH]) for start in range(0, mel.shape[0], MEL_CHUNK_BATCH)]
-            clip.tokens = torch.cat(chunks, 0).reshape(-1, QFORMER_OUT)
+            clip.tokens = torch.cat(chunks, 0).reshape(-1, self.output_dim)
         return clip.tokens
