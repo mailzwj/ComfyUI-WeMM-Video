@@ -2,11 +2,17 @@ from types import SimpleNamespace
 
 import torch
 
+import comfy.model_management
 import comfy.sd
 import comfy.sd1_clip
 import comfy.text_encoders.qwen35
 import comfy.text_encoders.qwen_vl
 import comfy.utils
+
+try:
+    import comfy.model_state
+except ImportError:  # ComfyUI before 0.48.0 keeps the decode cache without a ModelState
+    comfy.model_state = None
 
 from .wemm_audio import QFORMER_OUT, WemmAudioTower
 from .wemm_tokenizer import WemmTokenizer
@@ -59,11 +65,36 @@ class WemmClipModel(comfy.sd1_clip.SDClipModel):
         if isinstance(tokens, dict):
             tokens = next(iter(tokens.values()))
         tokens_only = [[t[0] for t in batch] for batch in tokens]
+        # ComfyUI 0.48.0 keeps the decode cache in a ModelState, so the base generate path needs one
+        # even though WeMM checkpoints have no MTP head. Older versions have neither the state nor
+        # the model_state argument, and must keep working unchanged.
+        kwargs = {"mtp": False}
+        state = getattr(self, "model_state", None)
+        if comfy.model_state is not None:
+            if state is None:
+                state = comfy.model_state.ModelState()
+                register = getattr(comfy.model_management, "register_ephemeral_model", None)
+                if register is not None:
+                    register(state)
+            kwargs["model_state"] = state
+            metadata = state.metadata
+            if "pending" in metadata:
+                if len(tokens_only) != 1:
+                    raise ValueError("Continuing a saved generation supports one sequence")
+                tokens_only[0] = metadata["pending"] + tokens_only[0]
+        else:
+            metadata = {}
         embeds, _, _, embeds_info = self.process_tokens(tokens_only, self.execution_device)
         position_ids = comfy.text_encoders.qwen_vl.qwen2vl_mrope_position_ids(embeds_info, embeds.shape[1], embeds.device)
+        if "pending" in metadata:
+            if position_ids is None:
+                position_ids = torch.arange(metadata["position"], metadata["position"] + embeds.shape[1],
+                                            device=embeds.device).unsqueeze(0)
+            else:
+                position_ids += metadata["position"]
         return self.transformer.generate(embeds, do_sample, max_length, temperature, top_k, top_p, min_p,
                                          repetition_penalty, seed, presence_penalty=presence_penalty,
-                                         position_ids=position_ids, mtp=False)
+                                         position_ids=position_ids, **kwargs)
 
 
 class WemmTEModel(comfy.sd1_clip.SD1ClipModel):

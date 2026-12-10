@@ -6,7 +6,9 @@
 - 输出：生成文本 + （可选）thinking 推理过程
 - 分词器、音频特征提取所需配置已内置本仓库，安装后无需额外下载依赖文件
 
-已在 ComfyUI 0.46.0 + RTX 5090 上验证 bf16 / int8 / nvfp4 三种权重。
+已在 ComfyUI 0.48.0 + RTX 5090 上验证 bf16 / int8 / nvfp4 三种权重。
+
+兼容 ComfyUI 0.48.0 及更早版本：0.48.0 起 ComfyUI 把解码 KV cache 交给 `ModelState` 管理，生成入口必须把 state 透传给底层 `generate`；旧版没有这套 API，节点会自动走原来的调用方式。
 
 ## Checkpoints 下载
 

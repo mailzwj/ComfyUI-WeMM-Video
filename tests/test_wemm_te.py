@@ -246,5 +246,105 @@ class WemmAudioOutputTests(unittest.TestCase):
         self.assertEqual(tokens.shape, (2, 2560))
 
 
+class WemmGenerateModelStateTests(unittest.TestCase):
+    """Regression: ComfyUI keeps the decode cache in a ModelState, so generate must forward one."""
+
+    def _clip_model(self, model_state):
+        clip = object.__new__(wemm_te.WemmClipModel)
+        clip.model_state = model_state
+        clip.execution_device = "cpu"
+        clip.process_tokens = MagicMock(return_value=(torch.zeros(1, 4, 8), None, None, []))
+        clip.transformer = MagicMock()
+        clip.transformer.generate = MagicMock(return_value=[7, 8])
+        return clip
+
+    def _generate(self, clip, tokens=[[(5, 1.0), (6, 1.0)]]):
+        with patch.object(
+            wemm_te.comfy.text_encoders.qwen_vl,
+            "qwen2vl_mrope_position_ids",
+            return_value=torch.arange(4).unsqueeze(0),
+        ):
+            return wemm_te.WemmClipModel.generate(
+                clip, tokens, True, 8, 1.0, 20, 0.95, 0.0, 1.0, 42, presence_penalty=1.5,
+            )
+
+    def test_supplied_model_state_is_forwarded_to_the_transformer(self):
+        state = wemm_te.comfy.model_state.ModelState()
+        clip = self._clip_model(state)
+
+        self._generate(clip)
+
+        self.assertIs(clip.transformer.generate.call_args.kwargs["model_state"], state)
+        self.assertFalse(clip.transformer.generate.call_args.kwargs["mtp"])
+
+    def test_missing_model_state_is_created_and_registered(self):
+        clip = self._clip_model(None)
+
+        with patch.object(wemm_te.comfy.model_management, "register_ephemeral_model") as register:
+            self._generate(clip)
+
+        state = clip.transformer.generate.call_args.kwargs["model_state"]
+        self.assertIsInstance(state, wemm_te.comfy.model_state.ModelState)
+        register.assert_called_once_with(state)
+
+    def test_saved_generation_state_resumes_from_the_pending_token(self):
+        state = wemm_te.comfy.model_state.ModelState(metadata={"pending": [99], "position": 40})
+        clip = self._clip_model(state)
+
+        self._generate(clip)
+
+        tokens = clip.process_tokens.call_args.args[0]
+        self.assertEqual(tokens, [[99, 5, 6]])
+        self.assertEqual(clip.transformer.generate.call_args.kwargs["position_ids"][0, 0].item(), 40)
+
+    def test_resume_rejects_more_than_one_sequence(self):
+        state = wemm_te.comfy.model_state.ModelState(metadata={"pending": [99], "position": 40})
+        clip = self._clip_model(state)
+
+        with self.assertRaises(ValueError):
+            self._generate(clip, tokens=[[(5, 1.0)], [(6, 1.0)]])
+
+
+class WemmGenerateLegacyComfyTests(unittest.TestCase):
+    """ComfyUI before 0.48.0 has no ModelState: generate must not reference it at all."""
+
+    def _legacy_clip(self):
+        clip = object.__new__(wemm_te.WemmClipModel)
+        # Pre-0.48 SDClipModel has no model_state attribute at all.
+        self.assertFalse(hasattr(clip, "model_state"))
+        clip.execution_device = "cpu"
+        clip.process_tokens = MagicMock(return_value=(torch.zeros(1, 4, 8), None, None, []))
+        clip.transformer = MagicMock()
+        clip.transformer.generate = MagicMock(return_value=[7, 8])
+        return clip
+
+    def _generate(self, clip):
+        with patch.object(wemm_te.comfy, "model_state", None), patch.object(
+            wemm_te.comfy.text_encoders.qwen_vl,
+            "qwen2vl_mrope_position_ids",
+            return_value=torch.arange(4).unsqueeze(0),
+        ):
+            return wemm_te.WemmClipModel.generate(
+                clip, [[(5, 1.0), (6, 1.0)]], True, 8, 1.0, 20, 0.95, 0.0, 1.0, 42, presence_penalty=1.5,
+            )
+
+    def test_legacy_generate_omits_model_state_argument(self):
+        clip = self._legacy_clip()
+
+        self._generate(clip)
+
+        kwargs = clip.transformer.generate.call_args.kwargs
+        self.assertNotIn("model_state", kwargs)
+        self.assertFalse(kwargs["mtp"])
+
+    def test_legacy_generate_does_not_touch_missing_state_apis(self):
+        clip = self._legacy_clip()
+
+        with patch.object(wemm_te.comfy.model_management, "register_ephemeral_model", create=True) as register:
+            self._generate(clip)
+
+        register.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
