@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+import logging
 
 import torch
 
@@ -102,6 +103,40 @@ class WemmTEModel(comfy.sd1_clip.SD1ClipModel):
         super().__init__(device=device, dtype=dtype, name="wemm", clip_model=WemmClipModel, model_options=model_options)
 
 
+def _restore_audio_quantized(audio):
+    """Dequantize audio-tower Linears that NVFP4 cannot execute.
+
+    The Q-Former hidden size is 4104 (4096 + 8) upstream, so ComfyUI's NVFP4
+    layout pads the weight/block scales to 4112 while the bias keeps 4104.
+    ComfyUI before 0.48 hits ``ValueError: Bias must be size 4112 but got 4104``
+    inside the kernel; 0.48 silently dequantizes on every forward instead.
+    Both are avoided by keeping those layers in bf16.
+    """
+    restored = []
+    named_modules = getattr(audio, "named_modules", None)
+    if named_modules is None:  # test doubles / non-module audio towers
+        return restored
+    for name, module in named_modules():
+        weight = getattr(module, "weight", None)
+        if weight is None or getattr(module, "quant_format", None) is None:
+            continue
+        if not hasattr(weight, "dequantize") or weight.dim() != 2:
+            continue
+        out_features, in_features = weight.shape
+        if out_features % 16 == 0 and in_features % 16 == 0:
+            continue
+        module.weight = torch.nn.Parameter(weight.dequantize().to(torch.bfloat16), requires_grad=False)
+        module.quant_format = None
+        module.layout_type = None
+        restored.append(name or "<root>")
+    if restored:
+        logging.warning(
+            "WeMM-Video: %d audio-tower Linear layers are 16-unaligned for NVFP4 and were "
+            "dequantized to bf16 (+~0.6 GiB). Re-export the checkpoint without the audio "
+            "Q-Former to avoid the runtime fallback (see issue #1).", len(restored))
+    return restored
+
+
 def load_wemm_clip(path):
     sd = comfy.utils.load_torch_file(path, safe_load=True)
     if "model.audio.q_tokens" not in sd or "model.language_model.embed_tokens.weight" not in sd:
@@ -138,4 +173,7 @@ def load_wemm_clip(path):
     audio_tokens = clip.cond_stage_model.wemm.transformer.audio.q_tokens.detach().to("cpu")
     if not torch.equal(audio_tokens, sd["audio.q_tokens"]):
         raise RuntimeError("WeMM audio tower weights did not load from {}".format(path))
+    restored = _restore_audio_quantized(clip.cond_stage_model.wemm.transformer.audio)
+    if restored:
+        clip.audio_quant_restored = restored
     return clip
